@@ -13,6 +13,7 @@ comprehensive treatment.
 """
 
 import abc
+from typing import ClassVar
 
 import equinox as eqx
 import jax
@@ -36,7 +37,15 @@ class AcquisitionFunction(eqx.Module, metaclass=abc.ABCMeta):
 
     Subclasses implement :meth:`__call__`, and may override :meth:`prepare` to bind
     constants that depend on the observed data.
+
+    Attributes:
+        log_scale (bool):
+            Whether scores are logarithms of a positive quantity (class attribute).
+            Convergence tests then compare absolute changes in score, which are
+            relative changes in that quantity.
     """
+
+    log_scale: ClassVar[bool] = False
 
     def prepare(self, posterior: Posterior) -> 'AcquisitionFunction':
         """Binds data-dependent constants (e.g., the incumbent best value).
@@ -250,6 +259,8 @@ class ExpectedImprovement(_ImprovementAcquisition):
     `Ament et al. (2023) <https://doi.org/10.48550/arXiv.2310.20708>`_.
     """
 
+    log_scale: ClassVar[bool] = True
+
     def __call__(self, x: jax.Array, posterior: Posterior) -> jax.Array:
         z, std = self._z_and_std(x, posterior)
         return jnp.log(std) + log_h(z)
@@ -272,6 +283,8 @@ class ProbabilityOfImprovement(_ImprovementAcquisition):
     coordinate repeatedly in batch selection, since shrinking the posterior variance
     where :math:`\mu_n(x) > f^*` only increases PI; prefer ``xi > 0``.
     """
+
+    log_scale: ClassVar[bool] = True
 
     def __call__(self, x: jax.Array, posterior: Posterior) -> jax.Array:
         z, _ = self._z_and_std(x, posterior)
