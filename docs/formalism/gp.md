@@ -101,3 +101,37 @@ solves involving this inverse.
     $$
 
     where the second line follows from $\sigma^2 I$ diagonal.
+
+### Batch Selection with the Kriging Believer Heuristic
+
+Selecting $q > 1$ sample coordinates jointly, by maximizing an acquisition function
+over all $q$ coordinates at once, is generally intractable. Instead,
+`GaussianProcess.get_sample_point` selects them greedily with the *Kriging Believer*
+heuristic (Ginsbourger, Le Riche, and Carraro 2010). After selecting $x^*$, the
+posterior is conditioned on a fantasized observation $(x^*, \mu_n(x^*), \sigma_f^2)$.
+Here $\mu_n$ is the current posterior mean and $\sigma_f^2$ is a fantasy noise variance,
+by default the mean observation variance of the training data floored at the nugget.
+The next coordinate is then selected under the updated posterior, and so on. The
+fantasized observations exist only during selection. They are discarded before
+`get_sample_point` returns, so the Gaussian process itself is not modified.
+
+Two properties of Gaussian process conditioning make this heuristic natural. First,
+the posterior covariance does not depend on observed values:
+
+$$
+k_{n+1}(u, v) = k_n(u, v) - \frac{k_n(u, x^*) \, k_n(x^*, v)}{k_n(x^*, x^*) + \sigma_f^2}.
+$$
+
+As a result, for maximum posterior variance sampling the greedy batch is exactly what
+sequential sampling would produce, whatever values are later observed. Second,
+fantasizing the posterior mean leaves the posterior mean unchanged:
+
+$$
+\mu_{n+1}(x) = \mu_n(x) + \frac{k_n(x, x^*)}{k_n(x^*, x^*) + \sigma_f^2} \left( \mu_n(x^*) - \mu_n(x^*) \right) = \mu_n(x).
+$$
+
+For acquisition functions that depend on the mean, such as UCB, EI, and PI, each
+fantasy only shrinks the predictive variance near $x^*$. This discourages the next
+selection from landing on top of the previous one without inventing information about
+$f$. The incumbent best value $f^*$ used by EI and PI is computed from the real
+observations only.
