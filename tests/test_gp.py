@@ -1,4 +1,6 @@
+import collections
 import unittest
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -229,6 +231,91 @@ class GaussianProcessTestCase(unittest.TestCase):
             g.get_sample_point(jnp.array([[5.0], [-3.0]]), ranges=ranges, n=1)
         with self.assertRaisesRegex(ValueError, 'q must be positive'):
             g.get_sample_point(jnp.array([0.5]), ranges=ranges, n=1, q=0)
+
+    def _count_steps(self, g, **kwargs):
+        """Runs get_sample_point, returning the selected point and the number of optimizer steps."""
+        with mock.patch.object(
+            gp.GaussianProcess,
+            '_step_sample_point',
+            wraps=gp.GaussianProcess._step_sample_point,
+        ) as step:
+            x_sample = g.get_sample_point(**kwargs)
+        return x_sample, step.call_count
+
+    def test_get_sample_point_stops_at_convergence(self):
+        """Tests that optimization stops once posterior variance plateaus, and that rtol=None does not."""
+        g = _scalar_gp()
+        g.condition(jnp.array([[0.0]]), jnp.array([[0.0]]), 1e-8)
+        kwargs = {
+            'x': jnp.array([0.25]),
+            'ranges': jnp.array([[0.0], [20.0]]),
+            'optim_kwargs': {'learning_rate': 0.05},
+        }
+
+        # Posterior variance 1 - exp(-2 x^2) approaches its supremum 1 without attaining it.
+        x_sample, steps = self._count_steps(g, n=5000, **kwargs)
+        self.assertLess(steps, 200)
+        self.assertGreater(float(g.posterior_covariance(x_sample, x_sample)[0, 0]), 0.98)
+
+        _, steps = self._count_steps(g, n=300, rtol=None, **kwargs)
+        self.assertEqual(steps, 300)
+
+    def test_scalar_objective_acquisitions_converge(self):
+        """Tests that UCB and EI converge early to the same point as a long optimization."""
+        g = _scalar_gp(D=4.0)
+        x_train = jnp.array([[0.0], [1.0], [2.0]])
+        g.condition(x_train, jnp.sin(3.0 * x_train), 1e-4)
+        kwargs = {
+            'x': jnp.array([0.6]),
+            'ranges': jnp.array([[0.0], [2.0]]),
+            'n': 1000,
+            'optim_kwargs': {'learning_rate': 0.01},
+        }
+
+        for acq in (gp.acquisition.UpperConfidenceBound(), gp.acquisition.ExpectedImprovement()):
+            x_converged, steps = self._count_steps(g, acquisition=acq, **kwargs)
+            x_long, _ = self._count_steps(g, acquisition=acq, rtol=None, **kwargs)
+            self.assertLess(steps, 100)
+            self.assertAlmostEqual(float(x_converged[0, 0]), float(x_long[0, 0]), delta=0.01)
+
+    def test_has_converged_window_semantics(self):
+        """Tests the windowed improvement criterion directly."""
+        def converged(values, rtol=1e-2, atol=0.0, log_scale=False, window=3):
+            history = collections.deque(values, maxlen=window + 1)
+            return gp.GaussianProcess._has_converged(history, rtol, atol, log_scale)
+
+        self.assertFalse(converged([1.0, 1.0, 1.0]))  # Window not yet full.
+        self.assertTrue(converged([10.0, 10.0, 10.05, 10.09]))  # 0.9% gain.
+        self.assertFalse(converged([10.0, 10.0, 10.05, 10.11]))  # 1.1% gain.
+        self.assertTrue(converged([-10.0, -10.0, -9.95, -9.91]))  # Relative to |best|.
+
+        # Log-scale values compare absolute differences (relative changes of exp(value)).
+        self.assertTrue(converged([-50.0, -50.0, -49.995, -49.991], log_scale=True))
+        self.assertFalse(converged([-50.0, -50.0, -49.98, -49.95], log_scale=True))  # ~5% gain in exp.
+        self.assertTrue(converged([-50.0, -50.0, -49.98, -49.95]))  # 0.1% gain if not log-scale.
+
+        # Values near zero rely on atol.
+        self.assertFalse(converged([0.0, 0.0, 1e-9, 2e-9]))
+        self.assertTrue(converged([0.0, 0.0, 1e-9, 2e-9], atol=1e-8))
+
+        # Nothing converges while the best value is still -inf.
+        self.assertFalse(converged([-np.inf, -np.inf, -np.inf, -np.inf]))
+        self.assertFalse(converged([-np.inf, 1.0, 1.0, 1.0]))
+
+    def test_get_sample_point_validates_convergence_arguments(self):
+        """Tests validation of rtol, atol, and window."""
+        g = _scalar_gp()
+        g.condition(jnp.array([[0.0]]), jnp.array([[0.0]]), 1e-8)
+        kwargs = {'x': jnp.array([0.5]), 'ranges': jnp.array([[0.0], [1.0]]), 'n': 1}
+
+        for bad, message in (
+            ({'rtol': -1.0}, 'rtol'),
+            ({'rtol': float('nan')}, 'rtol'),
+            ({'atol': -1.0}, 'atol'),
+            ({'window': 0}, 'window'),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                g.get_sample_point(**kwargs, **bad)
 
     def test_upper_confidence_bound_without_exploration_follows_mean(self):
         """Tests that UCB with beta = 0 finds extrema of the posterior mean."""

@@ -1,5 +1,6 @@
 """Builds Gaussian processes."""
 
+import collections
 from collections.abc import Callable
 
 import equinox as eqx
@@ -466,13 +467,24 @@ class GaussianProcess:
         acquisition: acquisition.AcquisitionFunction | None = None,
         q: int = 1,
         fantasy_noise: float | jax.Array | None = None,
+        rtol: float | None = 1e-2,
+        atol: float = 1e-8,
+        window: int = 10,
     ) -> jax.Array:
         """Selects ``q`` sample coordinates by maximizing an acquisition function.
 
         For each of the ``q`` coordinates, the acquisition function is evaluated at
         every in-domain starting coordinate in ``x``.  The best of them is then
-        refined by gradient-based optimization until ``n`` steps are taken or a step
-        leaves the domain, and the best in-domain iterate is kept.
+        refined by gradient-based optimization, and the best in-domain iterate is
+        kept.  Optimization stops when it converges, when a step leaves the domain,
+        or after ``n`` steps, whichever comes first.
+
+        Optimization converges when the best acquisition value found so far improves
+        by at most ``rtol * |best| + atol`` over the last ``window`` steps.  For
+        acquisition functions whose scores are logarithms (``log_scale``, e.g.
+        expected improvement), the improvement is instead compared with
+        ``rtol + atol``, which bounds the relative improvement of the underlying
+        quantity.
 
         When ``q > 1``, coordinates are selected greedily with the *Kriging Believer*
         heuristic.  After each selection the posterior is conditioned on a fantasized
@@ -496,7 +508,7 @@ class GaussianProcess:
                 Tolerance of the inclusion criterion constructed from ``hull``
                 or ``ranges``.
             n (int):
-                Number of steps to take in optimization, per selected coordinate.
+                Maximum number of optimization steps per selected coordinate.
             optim (callable):
                 Optax or Optax-style optimizer.
             optim_kwargs (dict):
@@ -514,6 +526,14 @@ class GaussianProcess:
                 Observation variance of fantasized observations when ``q > 1``.
                 Default is the mean observation variance of the training data,
                 floored at ``nugget``.
+            rtol (float or None):
+                Relative tolerance of the convergence criterion, default ``1e-2``.
+                If ``None``, optimization always takes ``n`` steps (unless a step
+                leaves the domain).
+            atol (float):
+                Absolute tolerance of the convergence criterion, default ``1e-8``.
+            window (int):
+                Number of steps over which improvement is measured, default ``10``.
 
         Returns:
             jax.Array:
@@ -523,6 +543,7 @@ class GaussianProcess:
             raise ValueError('Gaussian process must be conditioned before sampling.')
         if q < 1:
             raise ValueError('q must be positive.')
+        GaussianProcess._validate_convergence_args(rtol, atol, window)
 
         domain_contains = GaussianProcess._make_domain_predicate(
             self.dim, hull, ranges, inside_domain, tol
@@ -548,7 +569,7 @@ class GaussianProcess:
             scores = GaussianProcess._score_candidates(acquisition, post, starts)
             x_start = starts[jnp.argmax(scores)].reshape((1, self.dim))
             x_star = GaussianProcess._maximize_acquisition(
-                optim, acquisition, post, x_start, n, domain_contains
+                optim, acquisition, post, x_start, n, domain_contains, rtol, atol, window
             )
             points.append(x_star)
 
@@ -634,10 +655,17 @@ class GaussianProcess:
         x: jax.Array,
         n: int,
         domain_contains: Callable[[jax.Array], bool | jax.Array],
+        rtol: float | None = None,
+        atol: float = 0.0,
+        window: int = 1,
     ) -> jax.Array:
-        """Maximizes ``acq`` from ``x``, returning the best in-domain iterate."""
+        """Maximizes ``acq`` from ``x``, returning the best in-domain iterate.
+
+        See :meth:`get_sample_point` for the stopping criteria.
+        """
         optim_state = optim.init(x)
         best_x, best_value = x, -jnp.inf
+        history = collections.deque(maxlen=window + 1)  # Best values so far.
 
         for _ in range(n):
             optim_state, x_cand, value = GaussianProcess._step_sample_point(
@@ -650,6 +678,12 @@ class GaussianProcess:
             if value > best_value:  # value is the acquisition at x, not x_cand.
                 best_x, best_value = x, value
 
+            history.append(float(best_value))
+            if rtol is not None and GaussianProcess._has_converged(
+                history, rtol, atol, acq.log_scale
+            ):
+                break
+
             if not domain_contains(x_cand):
                 break
             x = x_cand
@@ -660,6 +694,49 @@ class GaussianProcess:
                 best_x = x
 
         return best_x
+
+    @staticmethod
+    def _validate_convergence_args(rtol: float | None, atol: float, window: int):
+        """Validates the convergence arguments of :meth:`get_sample_point`."""
+        if rtol is not None and not rtol >= 0:
+            raise ValueError('rtol must be None or nonnegative.')
+        if not atol >= 0:
+            raise ValueError('atol must be nonnegative.')
+        if window < 1:
+            raise ValueError('window must be positive.')
+
+    @staticmethod
+    def _has_converged(
+        history: collections.deque,
+        rtol: float,
+        atol: float,
+        log_scale: bool,
+    ) -> bool:
+        """Tests whether the best value improved by at most a tolerance over a window.
+
+        Args:
+            history (collections.deque):
+                Best values found so far, oldest first, with ``maxlen`` one more than
+                the window length.
+            rtol (float):
+                Relative tolerance.  For ``log_scale`` values, absolute differences
+                of logarithms are relative changes, so ``rtol`` is not scaled.
+            atol (float):
+                Absolute tolerance.
+            log_scale (bool):
+                Whether the values are logarithms.
+
+        Returns:
+            bool:
+                ``False`` until the history is full; afterwards, whether
+                ``history[-1] - history[0] <= rtol * scale + atol``.
+        """
+        if len(history) < history.maxlen:
+            return False
+
+        gain = history[-1] - history[0]
+        scale = 1.0 if log_scale else abs(history[-1])
+        return gain <= rtol * scale + atol
 
     @staticmethod
     @eqx.filter_jit
