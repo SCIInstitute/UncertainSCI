@@ -15,8 +15,10 @@ import optax
 from . import acquisition
 from . import kernel
 from . import mean
-from . import posterior
+from . import posterior  # noqa: F401  (exposes gp.posterior as part of the public API)
 from . import vis  # noqa: F401  (exposes gp.vis as part of the public API)
+
+# Import members directly whose names would otherwise be clobbered.
 from .acquisition import AcquisitionFunction, MaximumVariance
 from .posterior import Posterior
 
@@ -151,7 +153,7 @@ class GaussianProcess:
     def add_point(self, x, y, s):
         raise NotImplementedError
 
-    def posterior(self) -> posterior.Posterior:
+    def posterior(self) -> Posterior:
         """Returns an immutable snapshot of the current posterior.
 
         The snapshot is JAX-traceable and can be passed to acquisition functions
