@@ -4,8 +4,9 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 
-from . import kernel
-from . import mean
+# Import members directly whose names would otherwise be clobbered.
+from .kernel import CovarianceFactor, Kernel
+from .mean import Mean
 
 
 class Posterior(eqx.Module):
@@ -28,11 +29,11 @@ class Posterior(eqx.Module):
             Factorization of the noisy training covariance.
     """
 
-    mu: mean.Mean
-    k: kernel.Kernel
+    mu: Mean
+    k: Kernel
     train_x: jax.Array
     train_y: jax.Array
-    train_cov_factor: kernel.CovarianceFactor
+    train_cov_factor: CovarianceFactor
 
     @property
     def dim(self) -> int:
