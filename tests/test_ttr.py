@@ -97,7 +97,7 @@ class TTRTestCase(unittest.TestCase):
         (stabilized) Lanczos procedure for
         the discrete Chebyshev transformed to [0,1).
         """
-        N = np.random.randint(100)
+        N = np.random.randint(1, 100 + 1)
 
         x = np.arange(N) / N
         w = (1 / N) * np.ones(len(x))
