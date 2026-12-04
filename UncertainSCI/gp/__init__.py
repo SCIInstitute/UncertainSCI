@@ -1,18 +1,26 @@
 """Builds Gaussian processes."""
 
+import collections
 from collections.abc import Callable
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import jax.scipy.linalg
 import numpy as np
 import numpy.typing as npt
 import scipy.spatial as spatial
 import optax
 
+from . import acquisition
 from . import kernel
 from . import mean
+from . import posterior  # noqa: F401  (exposes gp.posterior as part of the public API)
 from . import vis  # noqa: F401  (exposes gp.vis as part of the public API)
+
+# Import members directly whose parent names would otherwise be clobbered.
+from .acquisition import AcquisitionFunction, MaximumVariance
+from .posterior import Posterior
 
 
 DEFAULT_OPTIM = optax.adam
@@ -144,6 +152,23 @@ class GaussianProcess:
 
     def add_point(self, x, y, s):
         raise NotImplementedError
+
+    def posterior(self) -> Posterior:  # noqa: F811  (class-scope name; does not shadow gp.posterior submodule)
+        """Returns an immutable snapshot of the current posterior.
+
+        The snapshot is JAX-traceable and can be passed to acquisition functions
+        (see :mod:`UncertainSCI.gp.acquisition`).
+        """
+        if not hasattr(self, 'train_x') or not hasattr(self, 'train_cov_factor'):
+            raise ValueError('Gaussian process must be conditioned first.')
+
+        return Posterior(
+            mu=self.mu,
+            k=self.k,
+            train_x=self.train_x,
+            train_y=self.train_y,
+            train_cov_factor=self.train_cov_factor,
+        )
 
     def validate_shapes(
         self,
@@ -441,12 +466,39 @@ class GaussianProcess:
         optim=DEFAULT_OPTIM,
         optim_kwargs: dict = DEFAULT_OPTIM_KWARGS,
         inside_domain: Callable[[jax.Array], bool | jax.Array] | None = None,
+        acquisition: acquisition.AcquisitionFunction | None = None,
+        q: int = 1,
+        fantasy_noise: float | jax.Array | None = None,
+        rtol: float | None = 1e-2,
+        atol: float = 1e-8,
+        window: int = 10,
     ) -> jax.Array:
-        """Optimizes a coordinate ``x`` to maximize posterior variance.
+        """Selects ``q`` sample coordinates by maximizing an acquisition function.
+
+        For each of the ``q`` coordinates, the acquisition function is evaluated at
+        every in-domain starting coordinate in ``x``.  The best of them is then
+        refined by gradient-based optimization, and the best in-domain iterate is
+        kept.  Optimization stops when it converges, when a step leaves the domain,
+        or after ``n`` steps, whichever comes first.
+
+        Optimization converges when the best acquisition value found so far improves
+        by at most ``rtol * |best| + atol`` over the last ``window`` steps.  For
+        acquisition functions whose scores are logarithms (``log_scale``, e.g.
+        expected improvement), the improvement is instead compared with
+        ``rtol + atol``, which bounds the relative improvement of the underlying
+        quantity.
+
+        When ``q > 1``, coordinates are selected greedily with the *Kriging Believer*
+        heuristic.  After each selection the posterior is conditioned on a fantasized
+        observation at that coordinate.  Its value is the current posterior mean and
+        its variance is ``fantasy_noise``.  The fantasized observations are local to
+        this call and this Gaussian process is not modified.
 
         Args:
             x (jax.Array or numpy.ndarray):
-                Candidate coordinate from which to start optimization.
+                Starting coordinate(s) for optimization: either a single coordinate
+                of shape ``(d,)``, or candidates of shape ``(m, d)``.  Candidates
+                outside the domain are ignored.
             hull (scipy.spatial.ConvexHull, optional):
                 Convex hull of coordinate domain. Mutually exclusive with
                 ``ranges`` and ``inside_domain``.
@@ -458,7 +510,7 @@ class GaussianProcess:
                 Tolerance of the inclusion criterion constructed from ``hull``
                 or ``ranges``.
             n (int):
-                Number of steps to take in optimization.
+                Maximum number of optimization steps per selected coordinate.
             optim (callable):
                 Optax or Optax-style optimizer.
             optim_kwargs (dict):
@@ -467,61 +519,247 @@ class GaussianProcess:
                 Predicate that accepts a candidate array of shape ``(1, dim)``
                 and returns whether it is in the coordinate domain. Mutually
                 exclusive with ``hull`` and ``ranges``.
+            acquisition (acquisition.AcquisitionFunction, optional):
+                Acquisition function to maximize.  Default
+                :class:`~UncertainSCI.gp.acquisition.MaximumVariance`.
+            q (int):
+                Number of coordinates to select, default ``1``.
+            fantasy_noise (float, optional):
+                Observation variance of fantasized observations when ``q > 1``.
+                Default is the mean observation variance of the training data,
+                floored at ``nugget``.
+            rtol (float or None):
+                Relative tolerance of the convergence criterion, default ``1e-2``.
+                If ``None``, optimization always takes ``n`` steps (unless a step
+                leaves the domain).
+            atol (float):
+                Absolute tolerance of the convergence criterion, default ``1e-8``.
+            window (int):
+                Number of steps over which improvement is measured, default ``10``.
+
+        Returns:
+            jax.Array:
+                Selected coordinates of shape ``(q, d)``.
         """
         if not hasattr(self, 'train_x') or not hasattr(self, 'train_cov_factor'):
             raise ValueError('Gaussian process must be conditioned before sampling.')
-
-        x = jnp.asarray(x)
-        if not jnp.issubdtype(x.dtype, jnp.inexact):
-            x = x.astype(jnp.float32)
-        if x.ndim > 1:
-            raise ValueError
-        if x.shape != (self.dim,):
-            raise ValueError
-        x = x.reshape((1, self.dim))
+        if q < 1:
+            raise ValueError('q must be positive.')
+        GaussianProcess._validate_convergence_args(rtol, atol, window)
 
         domain_contains = GaussianProcess._make_domain_predicate(
             self.dim, hull, ranges, inside_domain, tol
         )
+        starts = self._validate_starts(x, domain_contains)
 
-        if not domain_contains(x):
-            raise ValueError('Initial coordinate is outside the domain.')
+        if fantasy_noise is None:
+            fantasy_noise = self._fantasy_noise()
+        fantasy_noise = jnp.asarray(fantasy_noise, dtype=float)
+        if fantasy_noise.ndim != 0:
+            raise ValueError('fantasy_noise must be a scalar.')
+
+        post = self.posterior()
+        if acquisition is None:
+            acquisition = MaximumVariance()
+        acquisition = acquisition.prepare(post)
 
         optim = optim(**optim_kwargs)
+
+        fantasy_x, fantasy_y, fantasy_s = self.train_x, self.train_y, self.train_s
+        points = []
+        for i in range(q):
+            scores = GaussianProcess._score_candidates(acquisition, post, starts)
+            x_start = starts[jnp.argmax(scores)].reshape((1, self.dim))
+            x_star = GaussianProcess._maximize_acquisition(
+                optim, acquisition, post, x_start, n, domain_contains, rtol, atol, window
+            )
+            points.append(x_star)
+
+            if i == q - 1:
+                break
+
+            # Kriging Believer: observe the posterior mean, which leaves the posterior
+            # mean unchanged and shrinks the posterior variance near x_star.
+            fantasy_s = GaussianProcess._augment_noise(
+                fantasy_s, fantasy_x.shape[0], self.cdim, fantasy_noise
+            )
+            fantasy_y = jnp.concatenate((fantasy_y, post.mean(x_star)))
+            fantasy_x = jnp.concatenate((fantasy_x, x_star))
+            post = Posterior(
+                mu=self.mu,
+                k=self.k,
+                train_x=fantasy_x,
+                train_y=fantasy_y,
+                train_cov_factor=GaussianProcess._get_train_cov_factor(
+                    (self.mu, self.k), fantasy_x, fantasy_y, fantasy_s
+                ),
+            )
+
+        return jnp.concatenate(points)
+
+    def _validate_starts(
+        self,
+        x: jax.Array | npt.NDArray,
+        domain_contains: Callable[[jax.Array], bool | jax.Array],
+    ) -> jax.Array:
+        """Validates starting coordinates and returns those inside the domain as ``(m, d)``."""
+        x = jnp.asarray(x)
+        if not jnp.issubdtype(x.dtype, jnp.inexact):
+            x = x.astype(jnp.float32)
+
+        if x.ndim == 1:
+            if x.shape != (self.dim,):
+                raise ValueError
+            x = x.reshape((1, self.dim))
+        elif x.ndim != 2 or x.shape[1] != self.dim:
+            raise ValueError
+
+        inside = [bool(domain_contains(x[i:i + 1])) for i in range(x.shape[0])]
+        if not any(inside):
+            raise ValueError('No starting coordinate is inside the domain.')
+
+        return x[np.asarray(inside)]
+
+    def _fantasy_noise(self) -> jax.Array:
+        """Returns the mean observation variance of the training data, floored at ``nugget``."""
+        s = jnp.asarray(self.train_s, dtype=float)
+        size = self.train_x.shape[0] * self.cdim
+        if s.shape == (size, size):
+            s = jnp.diag(s)
+        return jnp.maximum(jnp.mean(s), self.nugget)
+
+    @staticmethod
+    def _augment_noise(
+        s: jax.Array,
+        n: int,
+        cdim: int,
+        s_new: jax.Array,
+    ) -> jax.Array:
+        """Appends isotropic noise ``s_new`` of one new observation to noise ``s`` of ``n``.
+
+        Scalar noise stays scalar when ``s_new == s``, preserving structured
+        factorizations such as :class:`~UncertainSCI.gp.kernel.KroneckerScalarNoiseFactor`.
+        """
+        size = n * cdim
+        if s.ndim == 0:
+            if bool(s == s_new):
+                return s
+            return jnp.concatenate((jnp.full(size, s), jnp.full(cdim, s_new)))
+        if s.shape == (size, size):
+            return jax.scipy.linalg.block_diag(s, s_new * jnp.eye(cdim))
+        return jnp.concatenate((s.reshape(-1), jnp.full(cdim, s_new)))
+
+    @staticmethod
+    def _maximize_acquisition(
+        optim,
+        acq: AcquisitionFunction,
+        post: Posterior,
+        x: jax.Array,
+        n: int,
+        domain_contains: Callable[[jax.Array], bool | jax.Array],
+        rtol: float | None = None,
+        atol: float = 0.0,
+        window: int = 1,
+    ) -> jax.Array:
+        """Maximizes ``acq`` from ``x``, returning the best in-domain iterate.
+
+        See :meth:`get_sample_point` for the stopping criteria.
+        """
         optim_state = optim.init(x)
+        best_x, best_value = x, -jnp.inf
+        history = collections.deque(maxlen=window + 1)  # Best values so far.
 
         for _ in range(n):
-            optim_state, x_cand, _variance = GaussianProcess._step_sample_point(
+            optim_state, x_cand, value = GaussianProcess._step_sample_point(
                 optim,
                 optim_state,
-                self.k,
-                self.train_x,
-                self.train_cov_factor,
+                acq,
+                post,
                 x
             )
+            if value > best_value:  # value is the acquisition at x, not x_cand.
+                best_x, best_value = x, value
+
+            history.append(float(best_value))
+            if rtol is not None and GaussianProcess._has_converged(
+                history, rtol, atol, acq.log_scale
+            ):
+                break
 
             if not domain_contains(x_cand):
                 break
             x = x_cand
+        else:
+            # The final iterate has not been scored yet.
+            value = GaussianProcess._score_candidates(acq, post, x)[0]
+            if value > best_value:
+                best_x = x
 
-        return x
+        return best_x
 
     @staticmethod
-    @jax.jit(static_argnames=('optim',))
+    def _validate_convergence_args(rtol: float | None, atol: float, window: int):
+        """Validates the convergence arguments of :meth:`get_sample_point`."""
+        if rtol is not None and not rtol >= 0:
+            raise ValueError('rtol must be None or nonnegative.')
+        if not atol >= 0:
+            raise ValueError('atol must be nonnegative.')
+        if window < 1:
+            raise ValueError('window must be positive.')
+
+    @staticmethod
+    def _has_converged(
+        history: collections.deque,
+        rtol: float,
+        atol: float,
+        log_scale: bool,
+    ) -> bool:
+        """Tests whether the best value improved by at most a tolerance over a window.
+
+        Args:
+            history (collections.deque):
+                Best values found so far, oldest first, with ``maxlen`` one more than
+                the window length.
+            rtol (float):
+                Relative tolerance.  For ``log_scale`` values, absolute differences
+                of logarithms are relative changes, so ``rtol`` is not scaled.
+            atol (float):
+                Absolute tolerance.
+            log_scale (bool):
+                Whether the values are logarithms.
+
+        Returns:
+            bool:
+                ``False`` until the history is full; afterwards, whether
+                ``history[-1] - history[0] <= rtol * scale + atol``.
+        """
+        if len(history) < history.maxlen:
+            return False
+
+        gain = history[-1] - history[0]
+        scale = 1.0 if log_scale else abs(history[-1])
+        return gain <= rtol * scale + atol
+
+    @staticmethod
+    @eqx.filter_jit
+    def _score_candidates(
+        acq: AcquisitionFunction,
+        post: Posterior,
+        x: jax.Array
+    ) -> jax.Array:
+        return jax.vmap(lambda xi: acq(xi.reshape((1, -1)), post))(x)
+
+    @staticmethod
+    @eqx.filter_jit
     def _step_sample_point(
         optim,
         optim_state,
-        k: kernel.Kernel,
-        train_x: jax.Array,
-        train_cov_factor: kernel.CovarianceFactor,
+        acq: AcquisitionFunction,
+        post: Posterior,
         x: jax.Array
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        def loss_fn(x):  # Negative posterior variance.
-            covariance = (
-                k(x, x) -
-                k(x, train_x) @ train_cov_factor.solve(k(train_x, x))
-            )
-            return -1 * jnp.sum(jnp.diag(covariance))
+        def loss_fn(x):
+            return -acq(x, post)
 
         loss, grads = jax.value_and_grad(loss_fn)(x)
         updates, optim_state = optim.update(grads, optim_state, x)
@@ -590,10 +828,7 @@ class GaussianProcess:
                 of the domain.
         """
         self.validate_input_shape(x)
-
-        d = (self.train_y - self.mu(self.train_x)).reshape(-1)
-        correction = self.k(x, self.train_x) @ self.train_cov_factor.solve(d)
-        return self.mu(x) + correction.reshape((-1, self.cdim))
+        return self.posterior().mean(x)
 
     def posterior_covariance(self, u, v) -> jax.Array:
         """Evaluates the posterior covariance at ``(u, v)``.
@@ -608,11 +843,7 @@ class GaussianProcess:
         """
         self.validate_input_shape(u)
         self.validate_input_shape(v)
-
-        return (
-            self.k(u, v) -
-            self.k(u, self.train_x) @ self.train_cov_factor.solve(self.k(self.train_x, v))
-        )
+        return self.posterior().covariance(u, v)
 
     def posterior_realization(self, x: jax.Array | npt.NDArray, p: int = 1) -> jax.Array:
         """Produces ``p`` realizations of the posterior at locations ``x``.
